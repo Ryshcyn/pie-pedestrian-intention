@@ -52,6 +52,7 @@ except Exception:  # pragma: no cover
 # --------------------------------------------------------------------------- #
 @dataclass
 class PedTrack:
+    """Per-frame bounding box and behavioral sequence for a single pedestrian track."""
     set_id: str
     video_id: str
     ped_id: str
@@ -66,6 +67,7 @@ class PedTrack:
 
 @dataclass
 class PedAttr:
+    """Video-level demographic, crossing intention, and intersection attributes for a pedestrian."""
     set_id: str
     video_id: str
     ped_id: str
@@ -93,6 +95,7 @@ def _attrs_of_box(box: ET.Element) -> Dict[str, str]:
 
 
 def parse_annt_xml(path: Path) -> Tuple[Dict[str, PedTrack], Dict[str, Counter], Dict]:
+    """Parse frame-level pedestrian tracks and surrounding traffic objects from a PIE ``*_annt.xml`` file."""
     """Parse one <video>_annt.xml.
 
     Returns (ped_tracks, other_counts, meta) where other_counts has keys
@@ -186,6 +189,7 @@ def parse_annt_xml(path: Path) -> Tuple[Dict[str, PedTrack], Dict[str, Counter],
 
 
 def parse_attr_xml(path: Path) -> List[PedAttr]:
+    """Parse pedestrian-level crossing intention and static road attributes from ``*_attributes.xml``."""
     set_id = path.parent.name
     video_id = path.stem.replace("_attributes", "")
     tree = ET.parse(path)
@@ -274,6 +278,7 @@ def _longest_run(seq: List[str], target: str) -> int:
 
 
 def summarize_track(pt: PedTrack) -> Dict:
+    """Compute track length, state transition counts, and longest-run summaries for one pedestrian."""
     L = len(pt.frames)
     return {
         "set_id": pt.set_id,
@@ -304,6 +309,7 @@ def summarize_track(pt: PedTrack) -> Dict:
 # Main analysis
 # --------------------------------------------------------------------------- #
 def analyze(root: Path, out_dir: Path) -> None:
+    """Run full PIE dataset profiling and write JSON, CSV, Markdown, and optional PNG summaries."""
     ann_root = root / "annotations" / "annotations"
     attr_root = root / "annotations" / "annotations_attributes"
     veh_root = root / "annotations" / "annotations_vehicle"

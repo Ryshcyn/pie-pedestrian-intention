@@ -1,17 +1,10 @@
-"""
-把每个 target ped 的 T 帧 embedding 视为一个 "时间链图":
-    * 节点: T 个时间步, 每节点是该帧空间编码后的 ped emb (d 维);
-    * 边  : 因果聚合 — 对每个 t 创建 (t' -> t) for all t' <= t
-            (含 self-loop t -> t). 这样 1-2 层 GATv2 即可让位置 t 看到完整历史.
-    * edge_attr 3 维: [Δt / T, is_self, is_past]
-P 个 ped 一次前向: 把它们的链图拼成一个大图 (PyG 风格), 节点偏移 p*T.
+"""Spatial GATv2 + Causal Temporal GAT model for pedestrian intention and action prediction.
 
-数据流::
-    每帧空间编码 (与 GAT2 一致) -> H_seq [P, T, d]
-    展开为 [P*T, d] + 因果链 edge_index (P 个独立连通分量)
-    GATv2Conv ×2 (edge_dim=3) -> [P*T, d]
-    取每个 ped 的 last frame (索引 p*T + (T-1)) -> [P, d]
-    intention/action heads (与 GAT2 一致)
+Each target pedestrian's ``T``-frame embedding sequence is modeled as a causal
+temporal chain graph with directed edges ``t' -> t`` for all ``t' <= t`` (including
+self-loops) and 3D edge features ``[dt / T, is_self, is_past]``. All ``P``
+pedestrians in a window are batched into one disjoint PyG graph for parallel
+temporal attention.
 """
 
 from __future__ import annotations
@@ -29,7 +22,15 @@ from torch_geometric.nn import GATv2Conv
 # FiLM
 # --------------------------------------------------------------------------- #
 class EgoFiLM(nn.Module):
+    """Feature-wise Linear Modulation (FiLM) conditioned on ego-vehicle OBD speed."""
+
     def __init__(self, ego_dim: int, hidden_dim: int):
+        """Initialize the FiLM MLP.
+
+        Args:
+            ego_dim: Input dimension of the ego-vehicle feature vector.
+            hidden_dim: Hidden dimension of node embeddings to modulate.
+        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(ego_dim, hidden_dim * 2),
@@ -38,6 +39,7 @@ class EgoFiLM(nn.Module):
         )
 
     def forward(self, h: torch.Tensor, ego_x: torch.Tensor) -> torch.Tensor:
+        """Apply affine modulation ``h * (1 + gamma) + beta`` to frame node embeddings."""
         gb = self.net(ego_x)
         gamma, beta = gb.chunk(2, dim=-1)
         return h * (1.0 + gamma.unsqueeze(0)) + beta.unsqueeze(0)
@@ -47,9 +49,12 @@ class EgoFiLM(nn.Module):
 # 空间编码器 (与 GAT2 相同)
 # --------------------------------------------------------------------------- #
 class SpatialEncoder(nn.Module):
+    """Per-frame heterogeneous traffic-scene encoder using EgoFiLM and stacked GATv2Conv layers."""
+
     def __init__(self, ped_dim: int, veh_dim: int, cw_dim: int, ego_dim: int,
                  edge_dim: int = 7, hidden_dim: int = 128,
                  n_layers: int = 2, n_heads: int = 4, dropout: float = 0.1):
+        """Initialize node projections, FiLM conditioning, and GATv2Conv blocks."""
         super().__init__()
         self.hidden_dim = hidden_dim
 
@@ -67,6 +72,7 @@ class SpatialEncoder(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(n_layers)])
 
     def forward(self, g: Data, device: torch.device) -> torch.Tensor:
+        """Encode all nodes in a single frame graph onto ``device``."""
         parts = []
         n_ped = g.ped_x.size(0)
         n_veh = g.veh_x.size(0)
@@ -94,11 +100,17 @@ class SpatialEncoder(nn.Module):
 # Temporal GAT 编码器
 # --------------------------------------------------------------------------- #
 def build_causal_chain(T: int, P: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """构造 P 个 ped 的因果时间链合并图.
+    """Build a batched causal temporal chain graph for ``P`` pedestrians over ``T`` frames.
+
+    Args:
+        T: Number of frames in the observation window.
+        P: Number of target pedestrians in the window.
+        device: Target PyTorch device.
 
     Returns:
-        edge_index : LongTensor [2, E]
-        edge_attr  : FloatTensor [E, 3]   [Δt/T, is_self, is_past]
+        A 2-tuple ``(edge_index, edge_attr)`` where ``edge_index`` has shape
+        ``[2, E]`` and ``edge_attr`` has shape ``[E, 3]`` encoding
+        ``[dt / T, is_self, is_past]``.
     """
     srcs: list[int] = []
     dsts: list[int] = []
@@ -121,8 +133,11 @@ def build_causal_chain(T: int, P: int, device) -> tuple[torch.Tensor, torch.Tens
 
 
 class TemporalGAT(nn.Module):
+    """Stacked causal GATv2Conv encoder operating over flattened temporal chain graphs."""
+
     def __init__(self, hidden_dim: int = 128, n_layers: int = 2,
                  n_heads: int = 4, dropout: float = 0.1):
+        """Initialize temporal GATv2Conv layers and residual LayerNorms."""
         super().__init__()
         per_head = hidden_dim // n_heads
         self.gats = nn.ModuleList([
@@ -133,7 +148,14 @@ class TemporalGAT(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(n_layers)])
 
     def forward(self, H_seq: torch.Tensor) -> torch.Tensor:
-        """H_seq: [P, T, d] -> [P, T, d]"""
+        """Aggregate causal history for each pedestrian across ``T`` frames.
+
+        Args:
+            H_seq: Per-frame pedestrian embeddings of shape ``[P, T, d]``.
+
+        Returns:
+            Temporally updated embeddings of shape ``[P, T, d]``.
+        """
         P, T, d = H_seq.shape
         device = H_seq.device
         # flatten 成 [P*T, d]
@@ -149,12 +171,15 @@ class TemporalGAT(nn.Module):
 # 主模型 (spatial GAT + temporal GAT)
 # --------------------------------------------------------------------------- #
 class GAT2_TempGAT_Model(nn.Module):
+    """Multi-pedestrian spatial GATv2 + causal Temporal GAT dual-head classifier."""
+
     def __init__(self, ped_dim: int, veh_dim: int, cw_dim: int,
                  ego_dim: int, static_dim: int = 0,
                  hidden_dim: int = 128,
                  n_spatial_layers: int = 2, n_spatial_heads: int = 4,
                  n_temporal_layers: int = 2, n_temporal_heads: int = 4,
                  dropout: float = 0.1, **_unused):
+        """Initialize spatial encoder, causal temporal GAT encoder, and dual task heads."""
         super().__init__()
         self.hidden_dim = hidden_dim
         self.static_dim = static_dim
@@ -195,6 +220,18 @@ class GAT2_TempGAT_Model(nn.Module):
     def forward(self, frame_graphs: List[Data],
                 ped_index_per_frame: torch.Tensor,
                 static_ctx: torch.Tensor | None = None):
+        """Run spatial-temporal graph encoding over a ``T``-frame window for ``P`` pedestrians.
+
+        Args:
+            frame_graphs: List of ``T`` frame-level PyG ``Data`` graphs.
+            ped_index_per_frame: LongTensor of shape ``[T, P]`` mapping each target
+                pedestrian to its node index in each frame.
+            static_ctx: Optional FloatTensor of shape ``[P, static_dim]`` with static
+                scene context for the intention head.
+
+        Returns:
+            A 2-tuple ``(int_logits, act_logits)``, each of shape ``[P]``.
+        """
         device = next(self.parameters()).device
         T = len(frame_graphs)
         idx_TP = ped_index_per_frame.to(device)

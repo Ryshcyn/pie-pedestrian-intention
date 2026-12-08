@@ -1,8 +1,9 @@
-"""
-* 一个样本 = 一个窗口 (T=15 帧), 内含 P 个 target ped;
-* 模型一次 forward 输出 [P] 维 logits, loss 在 P 维上加权平均;
-* batch_size=1 + 梯度累积 (图大小不一致);
-* intention/action 各自 BCEWithLogits + pos_weight + per-ped sample_weight.
+"""Unified training and validation entry point for the 2x2 PIE ablation experiments.
+
+Trains either ``GAT2_TempGAT_Model`` or ``GAT2_GRU_Model`` on 15-frame
+multi-pedestrian graph windows using ``batch_size=1`` with gradient accumulation,
+class-imbalance ``pos_weight``, occlusion-aware action sample weights, and
+optional label smoothing on crossing intention.
 """
 
 from __future__ import annotations
@@ -25,11 +26,13 @@ from models.temporal_gat import GAT2_TempGAT_Model
 
 
 def load_config(path: str) -> dict:
+    """Load an experiment configuration dictionary from a YAML file."""
     with open(path) as f:
         return yaml.safe_load(f)
 
 
 def pick_device() -> torch.device:
+    """Select the best available compute device (CUDA, Apple MPS, or CPU)."""
     if torch.cuda.is_available():
         return torch.device("cuda")
     if torch.backends.mps.is_available():
@@ -38,6 +41,7 @@ def pick_device() -> torch.device:
 
 
 def compute_pos_weights(label_stats: dict, split: str = "train") -> Dict[str, float]:
+    """Compute ``neg / pos`` class weights for intention and action BCE loss."""
     s = label_stats[split]
     return {
         "intention": max(s["int_neg"], 1) / max(s["int_pos"], 1),
@@ -48,10 +52,21 @@ def compute_pos_weights(label_stats: dict, split: str = "train") -> Dict[str, fl
 def _masked_weighted_bce_sum(logits: torch.Tensor, targets: torch.Tensor,
                              valid: torch.Tensor, weights: torch.Tensor,
                              pos_weight: float) -> Tuple[torch.Tensor, float]:
-    """返回 (sum(w * BCE), sum(w)).
+    """Compute masked, sample-weighted BCE loss sum and total weight sum.
 
-    上层 step 累加 sum_loss / total_weight 进行梯度缩放 (等价 per-ped 权重平均).
-    这样 window 内 P 个 ped 会被独立贡献梯度, 避免被 window-mean 稀释.
+    Accumulating ``sum_loss / total_weight`` across gradient-accumulation steps
+    normalizes per pedestrian rather than per window, preventing windows with
+    many pedestrians from being diluted.
+
+    Args:
+        logits: Predicted logits of shape ``[P]``.
+        targets: Binary or label-smoothed targets of shape ``[P]``.
+        valid: Boolean mask indicating valid labels of shape ``[P]``.
+        weights: Per-pedestrian sample weights of shape ``[P]``.
+        pos_weight: Positive-class BCE weight.
+
+    Returns:
+        A 2-tuple ``(weighted_loss_sum, valid_weight_sum)``.
     """
     if not valid.any():
         return logits.new_zeros(()), 0.0
@@ -63,6 +78,20 @@ def _masked_weighted_bce_sum(logits: torch.Tensor, targets: torch.Tensor,
 
 
 def run_epoch(model, loader, device, cfg, pw, optimizer=None):
+    """Run one training or validation epoch and return average loss and classification metrics.
+
+    Args:
+        model: Spatial-temporal GNN model instance.
+        loader: PyTorch ``DataLoader`` yielding single-window sample dicts.
+        device: Target compute device.
+        cfg: Parsed experiment configuration dictionary.
+        pw: Positive-class weights dict for ``"intention"`` and ``"action"``.
+        optimizer: Optional optimizer; if ``None``, runs in evaluation mode.
+
+    Returns:
+        A 2-tuple ``(mean_loss, metrics_dict)`` with F1, precision, recall,
+        and accuracy for both ``int`` and ``act`` heads.
+    """
     is_train = optimizer is not None
     model.train(is_train)
 
@@ -187,6 +216,7 @@ def run_epoch(model, loader, device, cfg, pw, optimizer=None):
 
 
 def main():
+    """CLI entry point to train and evaluate a single YAML ablation configuration."""
     parser = argparse.ArgumentParser(description="Train one final-report ablation configuration.")
     parser.add_argument("--config", required=True, help="Path to a YAML file in configs/.")
     args = parser.parse_args()

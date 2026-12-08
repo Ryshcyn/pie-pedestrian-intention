@@ -18,6 +18,15 @@ TRACK_TYPES = ("pedestrian", "vehicle", "traffic_light", "crosswalk")
 
 
 def parse_annotation_xml(xml_path: Path) -> dict:
+    """Parse bounding-box tracks from a PIE ``*_annt.xml`` file.
+
+    Args:
+        xml_path: Path to the annotation XML file.
+
+    Returns:
+        Dictionary mapping each label in ``TRACK_TYPES`` to a list of track
+        box sequences (excluding frames marked ``outside="1"``).
+    """
     tracks = {kind: [] for kind in TRACK_TYPES}
     for track_el in ET.parse(xml_path).getroot().findall("track"):
         label = track_el.get("label")
@@ -45,7 +54,15 @@ def parse_annotation_xml(xml_path: Path) -> dict:
 
 
 def parse_attributes_xml(xml_path: Path) -> dict:
-    """Return every field used by intention labels and static scene context."""
+    """Parse pedestrian intention probabilities and static scene attributes from XML.
+
+    Args:
+        xml_path: Path to a PIE ``*_attributes.xml`` file.
+
+    Returns:
+        Dictionary keyed by pedestrian ID containing ``intention_prob``,
+        ``intersection``, ``signalized``, and ``num_lanes``.
+    """
     if not xml_path.exists():
         return {}
     result = {}
@@ -67,7 +84,14 @@ def parse_attributes_xml(xml_path: Path) -> dict:
 
 
 def parse_obd_xml(xml_path: Path) -> dict:
-    """Return frame dictionaries; graph_builder consumes ``OBD_speed`` by name."""
+    """Parse per-frame ego-vehicle ``OBD_speed`` readings from a PIE OBD XML file.
+
+    Args:
+        xml_path: Path to a PIE ``*_obd.xml`` file.
+
+    Returns:
+        Dictionary keyed by integer frame ID mapping to ``{"OBD_speed": float}``.
+    """
     if not xml_path.exists():
         return {}
     result = {}
@@ -81,6 +105,15 @@ def parse_obd_xml(xml_path: Path) -> dict:
 
 
 def build_frame_index(tracks: dict) -> dict:
+    """Re-index parsed object tracks into a frame-keyed lookup dictionary.
+
+    Args:
+        tracks: Track dictionary returned by :func:`parse_annotation_xml`.
+
+    Returns:
+        Dictionary mapping integer frame ID to lists of pedestrians, vehicles,
+        traffic lights, and crosswalks present in that frame.
+    """
     frames = defaultdict(lambda: {
         "pedestrians": [], "vehicles": [],
         "traffic_lights": [], "crosswalks": [],
@@ -123,6 +156,7 @@ def build_frame_index(tracks: dict) -> dict:
 
 
 def get_all_videos(annotation_dir: Path) -> list[tuple[str, str]]:
+    """Discover all ``(set_id, video_id)`` pairs under ``annotation_dir``."""
     videos = []
     for xml_path in sorted(annotation_dir.glob("set*/*_annt.xml")):
         videos.append((xml_path.parent.name, xml_path.name.removesuffix("_annt.xml")))
@@ -130,6 +164,17 @@ def get_all_videos(annotation_dir: Path) -> list[tuple[str, str]]:
 
 
 def split_videos(videos, seed: int, train_ratio: float, val_ratio: float) -> dict:
+    """Split videos into train/val/test partitions at the video level to prevent leakage.
+
+    Args:
+        videos: Sequence of ``(set_id, video_id)`` tuples.
+        seed: Random seed for deterministic shuffling.
+        train_ratio: Fraction of videos assigned to training.
+        val_ratio: Fraction of videos assigned to validation.
+
+    Returns:
+        Dictionary with keys ``"train"``, ``"val"``, and ``"test"``.
+    """
     shuffled = list(videos)
     random.Random(seed).shuffle(shuffled)
     n_train = int(len(shuffled) * train_ratio)
@@ -142,6 +187,16 @@ def split_videos(videos, seed: int, train_ratio: float, val_ratio: float) -> dic
 
 
 def enumerate_windows(video_db: dict, t_obs: int, stride: int) -> list[tuple[int, int]]:
+    """Enumerate valid ``t_obs``-frame sliding windows containing at least one persistent pedestrian.
+
+    Args:
+        video_db: Single-video database dictionary returned by :func:`process_video`.
+        t_obs: Number of consecutive frames in each window.
+        stride: Step size between candidate window end frames.
+
+    Returns:
+        List of inclusive ``(start_frame, end_frame)`` tuples.
+    """
     frame_objects = video_db["frame_objects"]
     ped_frames = sorted(fid for fid, data in frame_objects.items() if data["pedestrians"])
     windows = []
@@ -163,6 +218,7 @@ def enumerate_windows(video_db: dict, t_obs: int, stride: int) -> list[tuple[int
 
 
 def compute_label_stats(databases: dict, splits: dict, windows_by_video: dict) -> dict:
+    """Aggregate positive/negative label counts per split for class-imbalance weighting."""
     stats = {}
     for split, videos in splits.items():
         counts = dict(int_pos=0, int_neg=0, int_na=0,
@@ -184,6 +240,7 @@ def compute_label_stats(databases: dict, splits: dict, windows_by_video: dict) -
 
 
 def process_video(pie_root: Path, set_id: str, video_id: str) -> dict:
+    """Parse and align frame objects, pedestrian attributes, and OBD speed for one video."""
     tracks = parse_annotation_xml(
         pie_root / "annotations" / set_id / f"{video_id}_annt.xml")
     return {
@@ -196,6 +253,7 @@ def process_video(pie_root: Path, set_id: str, video_id: str) -> dict:
 
 
 def main() -> None:
+    """CLI entry point to parse PIE XML annotations and save ``video_databases.pt`` and ``split_info.json``."""
     import torch
 
     parser = argparse.ArgumentParser()

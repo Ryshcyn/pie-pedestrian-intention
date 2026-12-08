@@ -1,23 +1,9 @@
-"""
-一个样本 = 一个滑窗 (T=15 帧).
+"""PyTorch Dataset returning 15-frame multi-pedestrian spatial graph windows.
 
-返回字段::
-    {
-        "frame_graphs"   : List[Data]   长度 T (graph_builder 多 ped 图)
-        "target_pids"    : List[str]    P 个待预测行人 (整 T 帧都出现)
-        "ped_index_per_frame": LongTensor [T, P]
-                            target_pids[p] 在第 t 帧 graph.ped_ids 中的下标
-                            (没出现则 -1; 因 full_obs 通常都 >=0)
-        "labels"         : {
-            "intention"  : FloatTensor [P]   软标签 ∈ [0,1]
-            "action"     : FloatTensor [P]   0/1
-        }
-        "label_masks"    : {
-            "intention"  : BoolTensor  [P]
-            "action"     : BoolTensor  [P]   全 True
-        }
-        "sample_weight"  : FloatTensor [P]   per-ped occlusion-aware 权重
-    }
+Each item represents one sliding window of ``T`` consecutive frames containing
+``P`` target pedestrians visible across the entire window, together with
+per-pedestrian intention/action binary labels, masks, static scene context,
+and occlusion-aware action sample weights.
 """
 
 from __future__ import annotations
@@ -40,6 +26,14 @@ _STATIC_DIM = 3
 
 
 def encode_static_ctx(ped_attr: dict) -> torch.Tensor:
+    """Encode 3D static scene context ``[is_intersection, has_signal, num_lanes/4]``.
+
+    Args:
+        ped_attr: Pedestrian attribute dictionary parsed from PIE attributes XML.
+
+    Returns:
+        FloatTensor of shape ``[3]``.
+    """
     inter = ped_attr.get("intersection", "")
     sig = ped_attr.get("signalized", "n/a") or "n/a"
     is_inter = 0.0 if inter == "midblock" else (1.0 if inter else 0.0)
@@ -53,15 +47,32 @@ def encode_static_ctx(ped_attr: dict) -> torch.Tensor:
 
 
 def get_static_ctx_dim() -> int:
+    """Return the dimensionality of the static scene-context vector."""
     return _STATIC_DIM
 
 
 class PIEDatasetB(Dataset):
+    """Multi-pedestrian sliding-window graph dataset for PIE intention/action tasks."""
+
     def __init__(self, video_dbs: Dict[str, dict], windows: List[dict],
                  vocab: Dict[str, Dict[str, int]] | None = None,  # 兼容签名, 不再使用
                  t_obs: int = 15, knn_k: int = 4, veh_dist: float = 0.20,
                  img_w: float = 1920.0, img_h: float = 1080.0,
                  require_full_obs: bool = True, include_look: bool = True):
+        """Initialize the dataset and filter windows to pedestrians visible across all ``t_obs`` frames.
+
+        Args:
+            video_dbs: Preprocessed per-video databases loaded from ``video_databases.pt``.
+            windows: List of window metadata dicts (``set_id``, ``vid_id``, ``frame_start``, ``frame_end``).
+            vocab: Legacy unused vocabulary argument kept for backward signature compatibility.
+            t_obs: Number of frames per observation window.
+            knn_k: Number of nearest pedestrian neighbors for spatial ``ped -> ped`` edges.
+            veh_dist: Normalized distance radius for ``veh -> ped`` edges.
+            img_w: Frame width in pixels for coordinate normalization.
+            img_h: Frame height in pixels for coordinate normalization.
+            require_full_obs: Kept for compatibility; target pedestrians must appear in all ``t_obs`` frames.
+            include_look: Whether to include the per-frame ``is_looking`` binary feature.
+        """
         self.video_dbs = video_dbs
         self.t_obs = t_obs
         self.knn_k = knn_k
@@ -94,9 +105,11 @@ class PIEDatasetB(Dataset):
             self.items.append((w, sorted(common)))
 
     def __len__(self) -> int:
+        """Return the number of valid multi-pedestrian observation windows."""
         return len(self.items)
 
     def __getitem__(self, idx: int) -> dict:
+        """Build frame graphs, target indices, labels, and sample weights for window ``idx``."""
         w, target_pids = self.items[idx]
         key = f"{w['set_id']}/{w['vid_id']}"
         db = self.video_dbs[key]
@@ -181,7 +194,7 @@ class PIEDatasetB(Dataset):
 
 
 def collate_fn(batch):
-    """batch_size=1 友好 collate, 自动过滤 None."""
+    """Unwrap a ``batch_size=1`` sample list and filter out ``None`` entries."""
     batch = [b for b in batch if b is not None]
     if not batch:
         return None

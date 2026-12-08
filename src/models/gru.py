@@ -1,13 +1,11 @@
-"""
-数据流:
-    每帧空间编码  (与 GAT 一致, ped/veh/cw + ego FiLM + GATv2Conv ×2)
-        -> per-frame ped emb [P, T, d]
-    GRU(input_size=d, hidden_size=d, num_layers=2, batch_first=True, bidirectional=False)
-        -> hidden seq [P, T, d];  取 last frame
-    intention 头: concat(last, static_proj(static_ctx))  -> MLP -> logit
-    action 头   : last                                    -> MLP -> logit
+"""Spatial GATv2 + Unidirectional GRU model for pedestrian intention and action prediction.
 
-GRU 是单向, 自然只看过去.
+Data flow:
+    1. Per-frame spatial encoding (ped/veh/crosswalk projections + EgoFiLM + 2-layer GATv2Conv)
+       produces pedestrian embeddings ``H_seq`` of shape ``[P, T, d]``.
+    2. A 2-layer unidirectional (causal) GRU processes each pedestrian's temporal sequence.
+    3. The final-frame hidden state feeds an intention head (concatenated with projected
+       static scene context) and an action head to emit per-pedestrian logits.
 """
 
 from __future__ import annotations
@@ -25,7 +23,15 @@ from torch_geometric.nn import GATv2Conv
 # FiLM (与 GAT2 相同)
 # --------------------------------------------------------------------------- #
 class EgoFiLM(nn.Module):
+    """Feature-wise Linear Modulation (FiLM) conditioned on ego-vehicle OBD speed."""
+
     def __init__(self, ego_dim: int, hidden_dim: int):
+        """Initialize the FiLM MLP.
+
+        Args:
+            ego_dim: Input dimension of the ego-vehicle feature vector.
+            hidden_dim: Hidden dimension of node embeddings to modulate.
+        """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(ego_dim, hidden_dim * 2),
@@ -34,6 +40,15 @@ class EgoFiLM(nn.Module):
         )
 
     def forward(self, h: torch.Tensor, ego_x: torch.Tensor) -> torch.Tensor:
+        """Apply affine modulation ``h * (1 + gamma) + beta`` to all nodes in a frame.
+
+        Args:
+            h: Node feature tensor of shape ``[N, hidden_dim]``.
+            ego_x: Ego-vehicle feature tensor of shape ``[ego_dim]``.
+
+        Returns:
+            Modulated node feature tensor of shape ``[N, hidden_dim]``.
+        """
         gb = self.net(ego_x)
         gamma, beta = gb.chunk(2, dim=-1)
         return h * (1.0 + gamma.unsqueeze(0)) + beta.unsqueeze(0)
@@ -43,9 +58,24 @@ class EgoFiLM(nn.Module):
 # 空间编码器 (与 GAT2 相同)
 # --------------------------------------------------------------------------- #
 class SpatialEncoder(nn.Module):
+    """Per-frame heterogeneous traffic-scene encoder using EgoFiLM and stacked GATv2Conv layers."""
+
     def __init__(self, ped_dim: int, veh_dim: int, cw_dim: int, ego_dim: int,
                  edge_dim: int = 7, hidden_dim: int = 128,
                  n_layers: int = 2, n_heads: int = 4, dropout: float = 0.1):
+        """Initialize node projections, FiLM conditioning, and GATv2Conv blocks.
+
+        Args:
+            ped_dim: Pedestrian node feature dimension (6 baseline, 7 with ``look``).
+            veh_dim: Vehicle node feature dimension.
+            cw_dim: Crosswalk node feature dimension.
+            ego_dim: Ego-vehicle feature dimension.
+            edge_dim: Spatial edge attribute dimension.
+            hidden_dim: Shared node embedding dimension (must be divisible by ``n_heads``).
+            n_layers: Number of stacked GATv2Conv layers.
+            n_heads: Number of attention heads per GATv2Conv layer.
+            dropout: Attention dropout probability.
+        """
         super().__init__()
         self.hidden_dim = hidden_dim
 
@@ -63,6 +93,15 @@ class SpatialEncoder(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(n_layers)])
 
     def forward(self, g: Data, device: torch.device) -> torch.Tensor:
+        """Encode all nodes in a single frame graph.
+
+        Args:
+            g: PyG ``Data`` graph built by :func:`src.graph_builder.build_frame_graph`.
+            device: Target compute device.
+
+        Returns:
+            Node embeddings of shape ``[N_t, hidden_dim]``.
+        """
         parts = []
         n_ped = g.ped_x.size(0)
         n_veh = g.veh_x.size(0)
@@ -90,12 +129,29 @@ class SpatialEncoder(nn.Module):
 # 主模型 (spatial GAT + GRU)
 # --------------------------------------------------------------------------- #
 class GAT2_GRU_Model(nn.Module):
+    """Multi-pedestrian spatial GATv2 + unidirectional GRU dual-head classifier."""
+
     def __init__(self, ped_dim: int, veh_dim: int, cw_dim: int,
                  ego_dim: int, static_dim: int = 0,
                  hidden_dim: int = 128,
                  n_spatial_layers: int = 2, n_spatial_heads: int = 4,
                  n_gru_layers: int = 2,
                  dropout: float = 0.1, **_unused):
+        """Initialize the spatial encoder, GRU temporal encoder, and dual task heads.
+
+        Args:
+            ped_dim: Pedestrian node feature dimension.
+            veh_dim: Vehicle node feature dimension.
+            cw_dim: Crosswalk node feature dimension.
+            ego_dim: Ego-vehicle feature dimension.
+            static_dim: Static scene-context feature dimension fed into the intention head.
+            hidden_dim: Shared hidden embedding dimension.
+            n_spatial_layers: Number of spatial GATv2Conv layers.
+            n_spatial_heads: Number of attention heads per spatial layer.
+            n_gru_layers: Number of stacked unidirectional GRU layers.
+            dropout: Dropout probability for attention, GRU, and MLP heads.
+            **_unused: Extra config keys ignored for unified model construction.
+        """
         super().__init__()
         self.hidden_dim = hidden_dim
         self.static_dim = static_dim
@@ -140,6 +196,18 @@ class GAT2_GRU_Model(nn.Module):
     def forward(self, frame_graphs: List[Data],
                 ped_index_per_frame: torch.Tensor,
                 static_ctx: torch.Tensor | None = None):
+        """Run spatial-temporal encoding over a ``T``-frame window for ``P`` pedestrians.
+
+        Args:
+            frame_graphs: List of ``T`` frame-level PyG ``Data`` graphs.
+            ped_index_per_frame: LongTensor of shape ``[T, P]`` mapping each target
+                pedestrian to its local node index in each frame (or ``-1`` if absent).
+            static_ctx: Optional FloatTensor of shape ``[P, static_dim]`` with static
+                scene context for the intention head.
+
+        Returns:
+            A 2-tuple ``(int_logits, act_logits)``, each of shape ``[P]``.
+        """
         device = next(self.parameters()).device
         T = len(frame_graphs)
         idx_TP = ped_index_per_frame.to(device)

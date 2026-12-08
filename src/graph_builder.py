@@ -1,22 +1,17 @@
-"""
-每帧 = 一张图. 设计目标:
-  * 图中所有行人都是预测对象 (no target);
-  * 所有节点维度尽量精简, 与 analysis/results/report.md 对齐;
-  * 边只用于把 "上下文" (其它 ped/车/人行横道) 信息汇聚到行人节点.
+"""Per-frame heterogeneous traffic-scene graph builder for PIE.
 
-节点维度::
-    ped_x : 7   = [cx, cy, w, h, vx, vy, is_looking]   # look: looking=1, else 0 (PIE 标注, 仅 9.49% 为 looking)
-    veh_x : 5   = [cx, cy, w, h, is_car]            # 与最终报告一致
-    cw_x  : 7   = [cx, cy, w, h, has_ped_tl, tl_stop, tl_go]  # effective TL 折进 cw
-    ego_x : 1   = [OBD_speed_norm]                  # FiLM 全局调制
+Constructs a single PyG ``Data`` graph per frame containing pedestrians,
+nearby vehicles, nearby crosswalks (with effective traffic-light state),
+and normalized ego-vehicle OBD speed.
 
-边类型 (4 种, edge_attr 末尾 4 维 one-hot)::
-    0: ped -> ped  (KNN-k, 双向)
-    1: veh -> ped  (半径内, 单向)
-    2: cw  -> ped  (cw 节点 -> 全部 ped)
-    3: self-loop
+Node feature layouts:
+    - ``ped_x``: 6D ``[cx, cy, w, h, vx, vy]`` (or 7D with ``is_looking``)
+    - ``veh_x``: 5D ``[cx, cy, w, h, is_car]``
+    - ``cw_x``: 7D ``[cx, cy, w, h, has_ped_tl, tl_stop, tl_go]``
+    - ``ego_x``: 1D ``[OBD_speed_norm]``
 
-注意: edge_attr = [dx, dy, dist, *type_oh(4)] 共 7 维.
+Edge attribute layout (7D): ``[dx, dy, dist, *type_one_hot(4)]`` covering
+``ped->ped`` (KNN), ``veh->ped`` (radius), ``cw->ped`` (dense), and self-loops.
 """
 
 from __future__ import annotations
@@ -54,6 +49,7 @@ MAX_CWS = 2                # 全图最多保留几个 crosswalk
 
 
 def _bbox_geom(b: dict, img_w: float, img_h: float):
+    """Convert pixel bounding box coordinates into normalized ``(cx, cy, w, h)``."""
     cx = (b["xtl"] + b["xbr"]) * 0.5 / img_w
     cy = (b["ytl"] + b["ybr"]) * 0.5 / img_h
     w  = (b["xbr"] - b["xtl"]) / img_w
@@ -63,10 +59,19 @@ def _bbox_geom(b: dict, img_w: float, img_h: float):
 
 def _effective_tl_for_cw(cw_xy: Tuple[float, float], tls: List[dict],
                          img_w: float, img_h: float) -> Tuple[float, float, float]:
-    """为单个 crosswalk 选 effective TL 状态.
+    """Select the effective traffic-light state associated with a crosswalk.
 
-    优先选 PED_TL_PREFER_DIST 半径内的 pedestrian 信号灯, 否则用最近 regular 信号灯.
-    Returns: (has_ped_tl, tl_stop, tl_go)
+    Prefers the closest pedestrian traffic light within ``PED_TL_PREFER_DIST``;
+    otherwise falls back to the nearest regular traffic light.
+
+    Args:
+        cw_xy: Normalized ``(cx, cy)`` center of the crosswalk.
+        tls: List of traffic-light annotation dictionaries in the current frame.
+        img_w: Frame width in pixels.
+        img_h: Frame height in pixels.
+
+    Returns:
+        A 3-tuple ``(has_ped_tl, tl_stop, tl_go)`` of binary indicators.
     """
     cx, cy = cw_xy
     best_ped, best_ped_d = None, float("inf")
@@ -95,6 +100,7 @@ def _effective_tl_for_cw(cw_xy: Tuple[float, float], tls: List[dict],
 
 
 def _edge_type_oh(t: int) -> List[float]:
+    """Return a 4D one-hot list encoding edge type ``t``."""
     oh = [0.0, 0.0, 0.0, 0.0]
     oh[t] = 1.0
     return oh
@@ -111,10 +117,24 @@ def build_frame_graph(
     img_h: float = IMG_H_DEFAULT,
     include_look: bool = True,
 ) -> Data:
-    """构建一帧多行人图.
+    """Build a single-frame multi-pedestrian spatial graph.
 
-    所有 pedestrian 都是节点; 不再有 "target" 概念.
-    每个 ped 节点是预测对象, 上层 dataset/model 按 id 跨帧对齐.
+    Args:
+        frame_data: Per-frame object annotations (pedestrians, vehicles,
+            crosswalks, traffic lights).
+        ego_frame: Per-frame ego-vehicle OBD dictionary containing ``OBD_speed``.
+        prev_ped_bboxes: Previous frame normalized ``(cx, cy)`` centers keyed by
+            pedestrian ID, used to compute velocity ``(vx, vy)``.
+        vocab: Legacy unused vocabulary argument kept for backward compatibility.
+        knn_k: Number of nearest pedestrian neighbors per pedestrian node.
+        veh_dist: Normalized Euclidean radius for ``veh -> ped`` directed edges.
+        img_w: Frame width in pixels.
+        img_h: Frame height in pixels.
+        include_look: Whether to append the binary ``is_looking`` feature to ``ped_x``.
+
+    Returns:
+        PyG ``Data`` object with node feature tensors, edge indices/attributes,
+        pedestrian IDs, action labels, occlusion tags, and cached bounding centers.
     """
     peds = frame_data.get("pedestrians", [])
     vehs = frame_data.get("vehicles", [])

@@ -24,6 +24,7 @@ COLORS = {
 
 
 def load_results():
+    """Load F1 scores from ``results/final_report_metrics.csv`` keyed by ``(task, encoder, look)``."""
     values = {}
     with SOURCE.open(newline="", encoding="utf-8") as file:
         for row in csv.DictReader(file):
@@ -32,16 +33,30 @@ def load_results():
 
 
 def line(x1, y1, x2, y2, **attrs):
+    """Build an SVG ``<line>`` element string with dash-normalized attributes."""
     settings = " ".join(f'{key.replace("_", "-")}="{value}"' for key, value in attrs.items())
     return f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" {settings}/>'
 
 
 def text(x, y, value, **attrs):
+    """Build an SVG ``<text>`` element string with dash-normalized attributes."""
     settings = " ".join(f'{key.replace("_", "-")}="{value}"' for key, value in attrs.items())
     return f'<text x="{x}" y="{y}" {settings}>{value}</text>'
 
 
 def panel(values, *, x, title, task, domain):
+    """Render one dumbbell-comparison SVG panel for either intention or action F1.
+
+    Args:
+        values: Mapping of ``(task, encoder, look_flag)`` to F1 scores.
+        x: Left x-coordinate of the panel in SVG canvas units.
+        title: Panel heading text.
+        task: Task key (``"intention"`` or ``"action"``).
+        domain: Inclusive ``(low, high)`` x-axis F1 range.
+
+    Returns:
+        List of SVG element strings for the panel.
+    """
     parts = [f'<rect x="{x}" y="205" width="585" height="390" rx="22" fill="{COLORS["panel"]}"/>']
     parts.append(text(x + 36, 253, title, fill=COLORS["text"], font_size="23", font_weight="700"))
     parts.append(text(x + 36, 283, "F1 score", fill=COLORS["muted"], font_size="14"))
@@ -85,6 +100,7 @@ def panel(values, *, x, title, task, domain):
 
 
 def main():
+    """Generate ``docs/final-results-summary.svg`` from ``results/final_report_metrics.csv``."""
     values = load_results()
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}" role="img">',
